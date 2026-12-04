@@ -1,3 +1,242 @@
+<?php
+require_once __DIR__ . '/auth.php';
+requireLogin();
+
+$role = $_SESSION['role'];
+$isStudent = $role === 'Siswa';
+$isAdmin = $role === 'Admin';
+if ($isStudent) {
+    header('Location: dashboard.php');
+    exit;
+}
+
+$allowedTypes = ['konseling', 'pengguna', 'siswa', 'guru'];
+$requestedType = is_string($_GET['type'] ?? null) ? $_GET['type'] : 'konseling';
+$type = in_array($requestedType, $allowedTypes, true) ? $requestedType : 'konseling';
+$backUrl = $type === 'konseling' ? 'dashboard.php' : 'data.php?type=' . rawurlencode($type);
+if (in_array($type, ['pengguna', 'siswa', 'guru'], true) && !$isAdmin) {
+    http_response_code(403);
+    exit('You do not have permission to manage users.');
+}
+
+$errorMessage = '';
+$editId = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT);
+$editRecord = null;
+if ($editId !== false && $editId !== null) {
+    $recordTable = match ($type) {
+        'pengguna' => 'akun',
+        'siswa' => 'siswa',
+        'guru' => 'guru',
+        default => 'konseling',
+    };
+    $recordIdColumn = match ($type) {
+        'pengguna' => 'id_akun',
+        'siswa' => 'id_siswa',
+        'guru' => 'id_guru',
+        default => 'id_konseling',
+    };
+    $recordQuery = $conn->prepare("SELECT * FROM `$recordTable` WHERE `$recordIdColumn` = ?");
+    $recordQuery->bind_param('i', $editId);
+    $recordQuery->execute();
+    $editRecord = $recordQuery->get_result()->fetch_assoc();
+    if (!$editRecord) {
+        http_response_code(404);
+        exit('Data yang dipilih tidak ditemukan.');
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verifyCsrfToken();
+    try {
+        if (($_POST['action'] ?? '') === 'save_account') {
+            requireAdmin();
+            if ($type !== 'pengguna') {
+                throw new InvalidArgumentException('Jenis data tidak sesuai dengan formulir.');
+            }
+            $username = trim((string) ($_POST['username'] ?? ''));
+            $password = (string) ($_POST['password'] ?? '');
+            $accountType = (string) ($_POST['account_type'] ?? '');
+            $teacherId = filter_var($_POST['teacher_id'] ?? null, FILTER_VALIDATE_INT);
+            $studentId = filter_var($_POST['student_id'] ?? null, FILTER_VALIDATE_INT);
+            if ($username === '' || strlen($username) > 50
+                || (!$editRecord && strlen($password) < 8)
+                || ($editRecord && $password !== '' && strlen($password) < 8)
+                || !in_array($accountType, ['Admin', 'Wali Kelas', 'Siswa'], true)) {
+                throw new InvalidArgumentException('Masukkan username, password minimal 8 karakter, dan tipe akun yang valid.');
+            }
+            $linkedTeacher = $accountType === 'Wali Kelas' && $teacherId ? $teacherId : null;
+            $linkedStudent = $accountType === 'Siswa' && $studentId ? $studentId : null;
+            if ($accountType === 'Wali Kelas' && $linkedTeacher === null) {
+                throw new InvalidArgumentException('Pilih guru untuk akun Wali Kelas.');
+            }
+            if ($accountType === 'Siswa' && $linkedStudent === null) {
+                throw new InvalidArgumentException('Pilih siswa untuk akun Siswa.');
+            }
+            $duplicate = $conn->prepare(
+                'SELECT id_akun FROM akun WHERE username = ? AND id_akun <> ?'
+            );
+            $duplicateId = $editRecord ? $editId : 0;
+            $duplicate->bind_param('si', $username, $duplicateId);
+            $duplicate->execute();
+            if ($duplicate->get_result()->num_rows > 0) {
+                throw new InvalidArgumentException('Username sudah digunakan.');
+            }
+            if ($editRecord) {
+                if ($password === '') {
+                    $update = $conn->prepare(
+                        'UPDATE akun SET username = ?, tipe_akun = ?, id_guru = ?, id_siswa = ? WHERE id_akun = ?'
+                    );
+                    $update->bind_param('ssiii', $username, $accountType, $linkedTeacher, $linkedStudent, $editId);
+                } else {
+                    $passwordHash = password_hash($password, PASSWORD_DEFAULT);
+                    $update = $conn->prepare(
+                        'UPDATE akun SET username = ?, password = ?, tipe_akun = ?, id_guru = ?, id_siswa = ? WHERE id_akun = ?'
+                    );
+                    $update->bind_param('sssiii', $username, $passwordHash, $accountType, $linkedTeacher, $linkedStudent, $editId);
+                }
+                $update->execute();
+            } else {
+                $passwordHash = password_hash($password, PASSWORD_DEFAULT);
+                $insert = $conn->prepare(
+                    'INSERT INTO akun (username, password, tipe_akun, id_guru, id_siswa) VALUES (?, ?, ?, ?, ?)'
+                );
+                $insert->bind_param('sssii', $username, $passwordHash, $accountType, $linkedTeacher, $linkedStudent);
+                $insert->execute();
+            }
+            header('Location: data.php?type=pengguna&status=saved');
+            exit;
+        }
+
+        if (in_array($_POST['action'] ?? '', ['save_student', 'save_teacher'], true)) {
+            requireAdmin();
+            $isSavingStudent = $_POST['action'] === 'save_student';
+            if ($type !== ($isSavingStudent ? 'siswa' : 'guru')) {
+                throw new InvalidArgumentException('Jenis data tidak sesuai dengan formulir.');
+            }
+            $name = trim((string) ($_POST['name'] ?? ''));
+            $identifier = trim((string) ($_POST['identifier'] ?? ''));
+            $gender = (string) ($_POST['gender'] ?? '');
+            $phone = trim((string) ($_POST['phone'] ?? ''));
+            if ($name === '' || strlen($name) > 100
+                || !in_array($gender, ['Laki-laki', 'Perempuan'], true)
+                || strlen($phone) > 20
+                || strlen($identifier) > ($isSavingStudent ? 20 : 30)) {
+                throw new InvalidArgumentException('Lengkapi data dengan benar dan periksa batas panjang setiap kolom.');
+            }
+
+            $identifier = $identifier === '' ? null : $identifier;
+            $phone = $phone === '' ? null : $phone;
+            if ($isSavingStudent) {
+                $birthdate = trim((string) ($_POST['birthdate'] ?? ''));
+                $dateValue = $birthdate === '' ? null : DateTime::createFromFormat('!Y-m-d', $birthdate);
+                if ($birthdate !== '' && (!$dateValue || $dateValue->format('Y-m-d') !== $birthdate)) {
+                    throw new InvalidArgumentException('Tanggal lahir tidak valid.');
+                }
+                $birthdate = $birthdate === '' ? null : $birthdate;
+                $classInput = (string) ($_POST['class_id'] ?? '');
+                $classId = $classInput === '' ? null : filter_var($classInput, FILTER_VALIDATE_INT);
+                if ($classInput !== '' && ($classId === false || $classId < 1)) {
+                    throw new InvalidArgumentException('Pilih kelas yang valid.');
+                }
+                if ($editRecord) {
+                    $save = $conn->prepare(
+                        'UPDATE siswa SET nisn = ?, nama = ?, jenis_kelamin = ?, tanggal_lahir = ?,
+                         id_kelas = ?, no_hp = ? WHERE id_siswa = ?'
+                    );
+                    $save->bind_param('ssssisi', $identifier, $name, $gender, $birthdate, $classId, $phone, $editId);
+                } else {
+                    $save = $conn->prepare(
+                        'INSERT INTO siswa (nisn, nama, jenis_kelamin, tanggal_lahir, id_kelas, no_hp)
+                         VALUES (?, ?, ?, ?, ?, ?)'
+                    );
+                    $save->bind_param('ssssis', $identifier, $name, $gender, $birthdate, $classId, $phone);
+                }
+                $save->execute();
+                header('Location: data.php?type=siswa&status=saved');
+            } else {
+                if ($editRecord) {
+                    $save = $conn->prepare(
+                        'UPDATE guru SET nip = ?, nama = ?, jenis_kelamin = ?, no_hp = ? WHERE id_guru = ?'
+                    );
+                    $save->bind_param('ssssi', $identifier, $name, $gender, $phone, $editId);
+                } else {
+                    $save = $conn->prepare(
+                        'INSERT INTO guru (nip, nama, jenis_kelamin, no_hp) VALUES (?, ?, ?, ?)'
+                    );
+                    $save->bind_param('ssss', $identifier, $name, $gender, $phone);
+                }
+                $save->execute();
+                header('Location: data.php?type=guru&status=saved');
+            }
+            exit;
+        }
+
+        if (($_POST['action'] ?? '') === 'save_counseling') {
+            if ($type !== 'konseling') {
+                throw new InvalidArgumentException('Jenis data tidak sesuai dengan formulir.');
+            }
+            $studentId = filter_var($_POST['student_id'] ?? null, FILTER_VALIDATE_INT);
+            $teacherId = filter_var($_POST['teacher_id'] ?? null, FILTER_VALIDATE_INT);
+            $category = trim((string) ($_POST['category'] ?? ''));
+            $date = (string) ($_POST['date'] ?? '');
+            $description = trim((string) ($_POST['description'] ?? ''));
+            $solution = trim((string) ($_POST['solution'] ?? ''));
+            $dateValue = DateTime::createFromFormat('!Y-m-d', $date);
+            if ($studentId === false || $studentId === null || $teacherId === false || $teacherId === null
+                || $category === '' || !$dateValue || $dateValue->format('Y-m-d') !== $date
+                || $description === '' || $solution === '') {
+                throw new InvalidArgumentException('Lengkapi semua data sesi konseling dengan benar.');
+            }
+            if ($editRecord) {
+                $update = $conn->prepare(
+                    'UPDATE konseling SET id_siswa = ?, id_guru_bk = ?, tanggal = ?, kategori_masalah = ?,
+                     deskripsi_masalah = ?, solusi = ? WHERE id_konseling = ?'
+                );
+                $update->bind_param(
+                    'iissssi',
+                    $studentId,
+                    $teacherId,
+                    $date,
+                    $category,
+                    $description,
+                    $solution,
+                    $editId
+                );
+                $update->execute();
+            } else {
+                $insert = $conn->prepare(
+                    'INSERT INTO konseling (id_siswa, id_guru_bk, tanggal, kategori_masalah, deskripsi_masalah, solusi)
+                     VALUES (?, ?, ?, ?, ?, ?)'
+                );
+                $insert->bind_param('iissss', $studentId, $teacherId, $date, $category, $description, $solution);
+                $insert->execute();
+            }
+            header('Location: dashboard.php');
+            exit;
+        }
+
+        throw new InvalidArgumentException('Permintaan tidak dikenali.');
+    } catch (InvalidArgumentException $error) {
+        $errorMessage = $error->getMessage();
+    } catch (mysqli_sql_exception $error) {
+        error_log('Form database operation failed: ' . $error->getMessage());
+        $errorMessage = 'Data gagal disimpan. Pastikan username/NISN/NIP unik dan relasi yang dipilih valid.';
+    }
+}
+
+$students = $conn->query('SELECT id_siswa, nama FROM siswa ORDER BY nama')->fetch_all(MYSQLI_ASSOC);
+$teachers = $conn->query('SELECT id_guru, nama FROM guru ORDER BY nama')->fetch_all(MYSQLI_ASSOC);
+$classes = $type === 'siswa'
+    ? $conn->query('SELECT id_kelas, nama_kelas FROM kelas ORDER BY nama_kelas')->fetch_all(MYSQLI_ASSOC)
+    : [];
+$profileName = $_SESSION['username'];
+if ($_SESSION['teacher_id'] !== null) {
+    $profileQuery = $conn->prepare('SELECT nama FROM guru WHERE id_guru = ?');
+    $profileQuery->bind_param('i', $_SESSION['teacher_id']);
+    $profileQuery->execute();
+    $profileName = $profileQuery->get_result()->fetch_column() ?: $profileName;
+}
+?>
 <!DOCTYPE html>
 <html lang="id">
 <head>
@@ -36,10 +275,6 @@
             background-color: #0d6efd;
             color: #fff;
         }
-        .form-tab { color: #0d6efd; background: transparent; border-radius: 0.375rem; }
-        .form-tab:hover { background: #e9ecef; }
-        .form-tab.active { color: #fff; background: #0d6efd; }
-        .nav-tabs { margin: 0; padding: 0; list-style: none; }
         .field-label { display: block; margin-bottom: 0.5rem; font-weight: 600; }
         .field-control {
             display: block; width: 100%; padding: 0.375rem 0.75rem; font-size: 1rem;
@@ -70,7 +305,6 @@
 <body>
 
 <div class="flex">
-    <!-- Sidebar -->
     <nav class="sidebar flex flex-col">
         <div class="brand flex items-center gap-2">
             <i class="bi bi-mortarboard-fill text-cyan-400"></i>
@@ -80,186 +314,280 @@
         <div class="flex items-center gap-2 border-b border-white/10 p-3">
             <i class="bi bi-person-circle text-3xl text-white"></i>
             <div>
-                <div class="profile-copy text-sm font-semibold" id="profileName">Guru BK</div>
-                <span class="rounded-full bg-green-600 px-2 py-1 text-xs text-white" style="font-size: 0.65rem;" id="profileRole">Guru BK</span>
+                <div class="profile-copy text-sm font-semibold" id="profileName"><?= escapeHtml($profileName) ?></div>
+                <span class="rounded-full bg-green-600 px-2 py-1 text-xs text-white" style="font-size: 0.65rem;" id="profileRole"><?= escapeHtml($role) ?></span>
             </div>
         </div>
 
         <ul class="mt-2 flex flex-col">
+            <li class="sidebar-heading">Menu Utama</li>
             <li>
-                <a class="nav-link" href="dashboard.php" aria-label="Dashboard" title="Dashboard">
-                    <i class="bi bi-speedometer2"></i><span>Dashboard</span>
-                </a>
-            </li>
-
-            <div class="sidebar-heading">Menu Utama</div>
-            <li>
-                <a class="nav-link active" id="nav-konseling" aria-label="Konseling" title="Konseling" onclick="switchForm('konseling')">
+                <a class="nav-link <?= $type === 'konseling' ? 'active' : '' ?>" href="dashboard.php" aria-label="Konseling" title="Konseling">
                     <i class="bi bi-chat-dots-fill"></i><span>Konseling</span>
                 </a>
             </li>
-            <li>
-                <a class="nav-link" id="nav-pengguna" aria-label="Pengguna" title="Pengguna" onclick="switchForm('pengguna')">
-                    <i class="bi bi-people-fill"></i><span>Pengguna</span>
-                </a>
-            </li>
+            <?php if ($isAdmin): ?>
+            <li><a class="nav-link <?= $type === 'pengguna' ? 'active' : '' ?>" href="data.php?type=pengguna"><i class="bi bi-people-fill"></i><span>Pengguna</span></a></li>
+            <li><a class="nav-link <?= $type === 'siswa' ? 'active' : '' ?>" href="data.php?type=siswa"><i class="bi bi-person-fill"></i><span>Siswa</span></a></li>
+            <li><a class="nav-link <?= $type === 'guru' ? 'active' : '' ?>" href="data.php?type=guru"><i class="bi bi-person-badge-fill"></i><span>Guru</span></a></li>
+            <?php endif; ?>
         </ul>
 
         <div class="mt-auto border-t border-white/10 p-3">
-            <a href="login.php" class="flex w-full items-center justify-center gap-1 rounded border border-white px-2 py-1 text-sm text-white hover:bg-white hover:text-slate-800" onclick="sessionStorage.removeItem('bkSession')">
+            <a href="logout.php" class="flex w-full items-center justify-center gap-1 rounded border border-white px-2 py-1 text-sm text-white hover:bg-white hover:text-slate-800">
                 <i class="bi bi-box-arrow-left"></i><span class="logout-label">Keluar</span>
             </a>
         </div>
     </nav>
 
-    <!-- Main Content -->
     <div class="flex flex-1 flex-col">
         <header class="flex items-center justify-between bg-white px-4 py-3 shadow-sm">
-            <h5 class="m-0 font-semibold text-slate-900" id="pageTitle">Sesi Konseling</h5>
+            <h5 class="m-0 font-semibold text-slate-900" id="pageTitle"><?=
+                match ($type) {
+                    'pengguna' => $editRecord ? 'Ubah Pengguna' : 'Tambah Pengguna',
+                    'siswa' => $editRecord ? 'Ubah Siswa' : 'Tambah Siswa',
+                    'guru' => $editRecord ? 'Ubah Guru' : 'Tambah Guru',
+                    default => $editRecord ? 'Ubah Sesi Konseling' : 'Sesi Konseling',
+                }
+            ?></h5>
             <nav aria-label="breadcrumb">
                 <ol class="m-0 flex list-none items-center gap-2 p-0 text-sm text-slate-500">
                     <li><a class="text-blue-600 hover:underline" href="dashboard.php">Home</a></li>
                     <li class="text-slate-400">/</li>
-                    <li class="text-slate-600" id="breadcrumbActive">Form Konseling</li>
+                    <li class="text-slate-600" id="breadcrumbActive"><?=
+                        match ($type) {
+                            'pengguna' => $editRecord ? 'Ubah Pengguna' : 'Form Pengguna',
+                            'siswa' => $editRecord ? 'Ubah Siswa' : 'Form Siswa',
+                            'guru' => $editRecord ? 'Ubah Guru' : 'Form Guru',
+                            default => $editRecord ? 'Ubah Konseling' : 'Form Konseling',
+                        }
+                    ?></li>
                 </ol>
             </nav>
         </header>
 
         <main class="p-4">
-            <div class="mb-4 hidden rounded border border-cyan-200 bg-cyan-50 p-4 text-cyan-900" id="studentNotice">
-                <h5 class="mb-2 font-semibold">Akses siswa</h5>
-                <p class="mb-3">Halaman ini hanya dapat dikelola oleh guru BK. Riwayat konseling Anda tersedia dalam mode baca-saja.</p>
-                        <a href="dashboard.php" class="inline-block rounded bg-blue-600 px-2 py-1 text-sm text-white hover:bg-blue-700">Lihat riwayat konseling</a>
-            </div>
-            <!-- Navigasi Switcher Tipe Form -->
-            <ul class="nav-tabs mb-3 flex gap-1">
-                <li>
-                    <button class="form-tab active px-4 py-2" id="btn-tab-konseling" onclick="switchForm('konseling')">
-                        <i class="bi bi-chat-left-text mr-1"></i> Tipe 1: Form Konseling
-                    </button>
-                </li>
-                <li>
-                    <button class="form-tab px-4 py-2" id="btn-tab-pengguna" onclick="switchForm('pengguna')">
-                        <i class="bi bi-person-plus mr-1"></i> Tipe 2: Form Pengguna
-                    </button>
-                </li>
-            </ul>
+            <?php if ($errorMessage !== ''): ?>
+                <div class="mb-3 rounded bg-red-50 p-3 text-red-700" role="alert"><?= escapeHtml($errorMessage) ?></div>
+            <?php elseif (isset($_GET['saved'])): ?>
+                <div class="mb-3 rounded bg-green-50 p-3 text-green-700" role="status"><?=
+                    match ($_GET['saved']) {
+                        'siswa' => 'Data siswa berhasil ditambahkan.',
+                        'guru' => 'Data guru berhasil ditambahkan.',
+                        default => 'Pengguna berhasil disimpan.',
+                    }
+                ?></div>
+            <?php endif; ?>
 
-            <!-- TIPE FORM 1: FORM INPUT KONSELING -->
-            <div id="section-konseling" class="overflow-hidden rounded-md bg-white shadow-sm">
+            <div id="section-konseling" class="<?= $type === 'konseling' ? '' : 'hidden' ?> overflow-hidden rounded-md bg-white shadow-sm">
                 <div class="bg-green-600 px-4 py-2 font-semibold text-white">
                     <i class="bi bi-pencil-square mr-1"></i> Form Input Konseling
                 </div>
                 <div class="p-4">
-                    <form id="counselingForm">
+                    <form id="counselingForm" method="post">
+                        <input type="hidden" name="csrf_token" value="<?= escapeHtml(csrfToken()) ?>">
+                        <input type="hidden" name="action" value="save_counseling">
                         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-                            <!-- Kolom Kiri -->
                             <div>
                                 <div class="mb-3">
                                     <label class="field-label">Siswa (`id_siswa`)</label>
-                                    <select class="field-control" name="studentId" required>
-                                        <option value="" selected disabled>-- Pilih Siswa --</option>
-                                        <option value="1">Faturrahman (XI PPLG )</option>
-                                        <option value="2">Fadil (XI TJKT 2)</option>
+                                    <select class="field-control" name="student_id" required>
+                                        <option value="" disabled <?= !$editRecord ? 'selected' : '' ?>>-- Pilih Siswa --</option>
+                                        <?php foreach ($students as $student): ?>
+                                            <option value="<?= (int) $student['id_siswa'] ?>" <?= (int) ($editRecord['id_siswa'] ?? 0) === (int) $student['id_siswa'] ? 'selected' : '' ?>><?= escapeHtml($student['nama']) ?></option>
+                                        <?php endforeach; ?>
                                     </select>
                                 </div>
 
                                 <div class="mb-3">
                                     <label class="field-label">Guru Pembimbing (`id_guru_bk`)</label>
-                                    <select class="field-control" name="teacher" required>
-                                        <option value="" selected disabled>-- Pilih Guru BK --</option>
-                                        <option value="1">pak joy, S.Pd</option>
-                                        <option value="2">Drs. Ahmad Fauzi</option>
+                                    <select class="field-control" name="teacher_id" required>
+                                        <option value="" disabled <?= !$editRecord ? 'selected' : '' ?>>-- Pilih Guru BK --</option>
+                                        <?php foreach ($teachers as $teacher): ?>
+                                            <option value="<?= (int) $teacher['id_guru'] ?>" <?= (int) ($editRecord['id_guru_bk'] ?? 0) === (int) $teacher['id_guru'] ? 'selected' : '' ?>><?= escapeHtml($teacher['nama']) ?></option>
+                                        <?php endforeach; ?>
                                     </select>
                                 </div>
 
                                 <div class="mb-3">
                                     <label class="field-label">Kategori Masalah (`kategori_masalah`)</label>
                                     <select class="field-control" name="category" required>
-                                        <option value="Konseling Belajar">Konseling Belajar</option>
-                                        <option value="Konseling Pribadi">Konseling Pribadi</option>
-                                        <option value="Konseling Sosial">Konseling Sosial</option>
-                                        <option value="Konseling Karir">Konseling Karir</option>
+                                        <?php foreach (['Konseling Belajar', 'Konseling Pribadi', 'Konseling Sosial', 'Konseling Karir'] as $category): ?>
+                                            <option value="<?= escapeHtml($category) ?>" <?= ($editRecord['kategori_masalah'] ?? '') === $category ? 'selected' : '' ?>><?= escapeHtml($category) ?></option>
+                                        <?php endforeach; ?>
                                     </select>
                                 </div>
 
                                 <div class="mb-3">
                                     <label class="field-label">Tanggal (`tanggal`)</label>
-                                    <input type="date" class="field-control" name="date" required>
+                                    <input type="date" class="field-control" name="date" value="<?= escapeHtml($editRecord['tanggal'] ?? date('Y-m-d')) ?>" required>
                                 </div>
                             </div>
 
-                            <!-- Kolom Kanan -->
                             <div>
                                 <div class="mb-3">
                                     <label class="field-label">Deskripsi Permasalahan (`deskripsi_masalah`)</label>
-                                    <textarea class="field-control" name="description" rows="4" placeholder="Tuliskan detail permasalahan siswa..." required></textarea>
+                                    <textarea class="field-control" name="description" rows="4" placeholder="Tuliskan detail permasalahan siswa..." required><?= escapeHtml($editRecord['deskripsi_masalah'] ?? '') ?></textarea>
                                 </div>
 
                                 <div class="mb-3">
                                     <label class="field-label">Solusi / Tindak Lanjut (`solusi`)</label>
-                                    <textarea class="field-control" name="solution" rows="4" placeholder="Tuliskan solusi atau rencana tindak lanjut..." required></textarea>
+                                    <textarea class="field-control" name="solution" rows="4" placeholder="Tuliskan solusi atau rencana tindak lanjut..." required><?= escapeHtml($editRecord['solusi'] ?? '') ?></textarea>
                                 </div>
                             </div>
                         </div>
 
                         <div class="mt-2 flex justify-end gap-2 border-t pt-3">
-                            <a href="dashboard.php" class="btn-secondary rounded px-3 py-1.5">Kembali</a>
-                            <button type="submit" class="rounded bg-green-600 px-4 py-1.5 text-white hover:bg-green-700">Simpan Sesi</button>
+                            <a href="<?= escapeHtml($backUrl) ?>" class="btn-secondary rounded px-3 py-1.5">Kembali</a>
+                            <button type="submit" class="rounded bg-green-600 px-4 py-1.5 text-white hover:bg-green-700"><?= $editRecord ? 'Simpan Perubahan' : 'Simpan Sesi' ?></button>
                         </div>
                     </form>
                 </div>
             </div>
 
-            <!-- TIPE FORM 2: FORM INPUT PENGGUNA (AKUN) -->
-            <div id="section-pengguna" class="hidden overflow-hidden rounded-md bg-white shadow-sm">
+            <div id="section-pengguna" class="<?= $type === 'pengguna' ? '' : 'hidden' ?> overflow-hidden rounded-md bg-white shadow-sm">
                 <div class="bg-blue-600 px-4 py-2 font-semibold text-white">
                     <i class="bi bi-person-fill-gear mr-1"></i> Form Input Pengguna (Tabel Akun)
                 </div>
                 <div class="p-4">
-                    <form id="userForm">
+                    <form id="userForm" method="post">
+                        <input type="hidden" name="csrf_token" value="<?= escapeHtml(csrfToken()) ?>">
+                        <input type="hidden" name="action" value="save_account">
                         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
                             <div>
                                 <label class="field-label">Username</label>
-                                <input type="text" class="field-control" name="username" placeholder="Masukkan username login" required>
+                                <input type="text" class="field-control" name="username" maxlength="50" value="<?= escapeHtml($editRecord['username'] ?? '') ?>" placeholder="Masukkan username login" required>
                             </div>
 
                             <div>
                                 <label class="field-label">Password</label>
-                                <input type="password" class="field-control" name="password" placeholder="Masukkan password" required>
+                                <input type="password" class="field-control" name="password" placeholder="<?= $editRecord ? 'Kosongkan jika tidak diubah' : 'Minimal 8 karakter' ?>" minlength="8" autocomplete="new-password" <?= $editRecord ? '' : 'required' ?>>
                             </div>
 
                             <div>
                                 <label class="field-label">Tipe Akun</label>
-                                <select class="field-control" id="tipeAkun" onchange="toggleRelasiAkun()" required>
-                                    <option value="Admin">Admin (BK)</option>
-                                    <option value="Wali Kelas">Wali Kelas</option>
-                                    <option value="Siswa">Siswa</option>
+                                <select class="field-control" id="tipeAkun" name="account_type" onchange="toggleRelasiAkun()" required>
+                                    <option value="Admin" <?= ($editRecord['tipe_akun'] ?? '') === 'Admin' ? 'selected' : '' ?>>Admin (BK)</option>
+                                    <option value="Wali Kelas" <?= ($editRecord['tipe_akun'] ?? '') === 'Wali Kelas' ? 'selected' : '' ?>>Wali Kelas</option>
+                                    <option value="Siswa" <?= ($editRecord['tipe_akun'] ?? '') === 'Siswa' ? 'selected' : '' ?>>Siswa</option>
                                 </select>
                             </div>
 
                             <div id="fieldGuru">
                                 <label class="field-label">Relasi Guru (Opsional)</label>
-                                <select class="field-control" name="teacherId">
-                                    <option value="">-- Tidak Terhubung / Pilih Guru --</option>
-                                    <option value="1">pak joy, S.Pd</option>
-                                    <option value="2">Budi Hartono, M.Pd (Wali Kelas)</option>
+                                <select class="field-control" name="teacher_id">
+                                    <option value="">-- Pilih Guru --</option>
+                                    <?php foreach ($teachers as $teacher): ?>
+                                        <option value="<?= (int) $teacher['id_guru'] ?>" <?= (int) ($editRecord['id_guru'] ?? 0) === (int) $teacher['id_guru'] ? 'selected' : '' ?>><?= escapeHtml($teacher['nama']) ?></option>
+                                    <?php endforeach; ?>
                                 </select>
                             </div>
 
                             <div class="hidden" id="fieldSiswa">
                                 <label class="field-label">Relasi Siswa (Opsional)</label>
-                                <select class="field-control" name="studentId">
-                                    <option value="">-- Tidak Terhubung / Pilih Siswa --</option>
-                                    <option value="1">Faturrahman (XI PPLG )</option>
-                                    <option value="2">Fadil (XI TJKT 2)</option>
+                                <select class="field-control" name="student_id">
+                                <option value="">-- Pilih Siswa --</option>
+                                <?php foreach ($students as $student): ?>
+                                    <option value="<?= (int) $student['id_siswa'] ?>" <?= (int) ($editRecord['id_siswa'] ?? 0) === (int) $student['id_siswa'] ? 'selected' : '' ?>><?= escapeHtml($student['nama']) ?></option>
+                                <?php endforeach; ?>
                                 </select>
                             </div>
                         </div>
 
                         <div class="mt-4 flex justify-end gap-2 border-t pt-3">
-                            <a href="dashboard.php" class="btn-secondary rounded px-3 py-1.5">Kembali</a>
-                            <button type="submit" class="rounded bg-blue-600 px-4 py-1.5 text-white hover:bg-blue-700">Simpan Pengguna</button>
+                            <a href="<?= escapeHtml($backUrl) ?>" class="btn-secondary rounded px-3 py-1.5">Kembali</a>
+                            <button type="submit" class="rounded bg-blue-600 px-4 py-1.5 text-white hover:bg-blue-700"><?= $editRecord ? 'Simpan Perubahan' : 'Simpan Pengguna' ?></button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+
+            <div id="section-siswa" class="<?= $type === 'siswa' ? '' : 'hidden' ?> overflow-hidden rounded-md bg-white shadow-sm">
+                <div class="bg-cyan-600 px-4 py-2 font-semibold text-white">
+                    <i class="bi bi-person-plus-fill mr-1"></i> Form <?= $editRecord ? 'Ubah' : 'Tambah' ?> Siswa
+                </div>
+                <div class="p-4">
+                    <form method="post">
+                        <input type="hidden" name="csrf_token" value="<?= escapeHtml(csrfToken()) ?>">
+                        <input type="hidden" name="action" value="save_student">
+                        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                            <div>
+                                <label class="field-label" for="studentNisn">NISN</label>
+                                <input id="studentNisn" type="text" class="field-control" name="identifier" maxlength="20" value="<?= escapeHtml($editRecord['nisn'] ?? '') ?>">
+                            </div>
+                            <div>
+                                <label class="field-label" for="studentName">Nama Siswa</label>
+                                <input id="studentName" type="text" class="field-control" name="name" maxlength="100" value="<?= escapeHtml($editRecord['nama'] ?? '') ?>" required>
+                            </div>
+                            <div>
+                                <label class="field-label" for="studentGender">Jenis Kelamin</label>
+                                <select id="studentGender" class="field-control" name="gender" required>
+                                    <option value="">-- Pilih Jenis Kelamin --</option>
+                                    <option value="Laki-laki" <?= ($editRecord['jenis_kelamin'] ?? '') === 'Laki-laki' ? 'selected' : '' ?>>Laki-laki</option>
+                                    <option value="Perempuan" <?= ($editRecord['jenis_kelamin'] ?? '') === 'Perempuan' ? 'selected' : '' ?>>Perempuan</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="field-label" for="studentBirthdate">Tanggal Lahir</label>
+                                <input id="studentBirthdate" type="date" class="field-control" name="birthdate" value="<?= escapeHtml($editRecord['tanggal_lahir'] ?? '') ?>">
+                            </div>
+                            <div>
+                                <label class="field-label" for="studentClass">Kelas</label>
+                                <select id="studentClass" class="field-control" name="class_id">
+                                    <option value="">-- Belum ditentukan --</option>
+                                    <?php foreach ($classes as $class): ?>
+                                        <option value="<?= (int) $class['id_kelas'] ?>" <?= (int) ($editRecord['id_kelas'] ?? 0) === (int) $class['id_kelas'] ? 'selected' : '' ?>><?= escapeHtml($class['nama_kelas']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="field-label" for="studentPhone">Nomor HP</label>
+                                <input id="studentPhone" type="tel" class="field-control" name="phone" maxlength="20" value="<?= escapeHtml($editRecord['no_hp'] ?? '') ?>">
+                            </div>
+                        </div>
+                        <p class="mt-3 text-sm text-slate-500">Akun login siswa dapat dibuat terpisah melalui menu Pengguna.</p>
+                        <div class="mt-4 flex justify-end gap-2 border-t pt-3">
+                            <a href="<?= escapeHtml($backUrl) ?>" class="btn-secondary rounded px-3 py-1.5">Kembali</a>
+                            <button type="submit" class="rounded bg-cyan-600 px-4 py-1.5 text-white hover:bg-cyan-700"><?= $editRecord ? 'Simpan Perubahan' : 'Simpan Siswa' ?></button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+
+            <div id="section-guru" class="<?= $type === 'guru' ? '' : 'hidden' ?> overflow-hidden rounded-md bg-white shadow-sm">
+                <div class="bg-indigo-600 px-4 py-2 font-semibold text-white">
+                    <i class="bi bi-person-badge-fill mr-1"></i> Form <?= $editRecord ? 'Ubah' : 'Tambah' ?> Guru
+                </div>
+                <div class="p-4">
+                    <form method="post">
+                        <input type="hidden" name="csrf_token" value="<?= escapeHtml(csrfToken()) ?>">
+                        <input type="hidden" name="action" value="save_teacher">
+                        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                            <div>
+                                <label class="field-label" for="teacherNip">NIP</label>
+                                <input id="teacherNip" type="text" class="field-control" name="identifier" maxlength="30" value="<?= escapeHtml($editRecord['nip'] ?? '') ?>">
+                            </div>
+                            <div>
+                                <label class="field-label" for="teacherName">Nama Guru</label>
+                                <input id="teacherName" type="text" class="field-control" name="name" maxlength="100" value="<?= escapeHtml($editRecord['nama'] ?? '') ?>" required>
+                            </div>
+                            <div>
+                                <label class="field-label" for="teacherGender">Jenis Kelamin</label>
+                                <select id="teacherGender" class="field-control" name="gender" required>
+                                    <option value="">-- Pilih Jenis Kelamin --</option>
+                                    <option value="Laki-laki" <?= ($editRecord['jenis_kelamin'] ?? '') === 'Laki-laki' ? 'selected' : '' ?>>Laki-laki</option>
+                                    <option value="Perempuan" <?= ($editRecord['jenis_kelamin'] ?? '') === 'Perempuan' ? 'selected' : '' ?>>Perempuan</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="field-label" for="teacherPhone">Nomor HP</label>
+                                <input id="teacherPhone" type="tel" class="field-control" name="phone" maxlength="20" value="<?= escapeHtml($editRecord['no_hp'] ?? '') ?>">
+                            </div>
+                        </div>
+                        <p class="mt-3 text-sm text-slate-500">Akun login guru dapat dibuat terpisah melalui menu Pengguna.</p>
+                        <div class="mt-4 flex justify-end gap-2 border-t pt-3">
+                            <a href="<?= escapeHtml($backUrl) ?>" class="btn-secondary rounded px-3 py-1.5">Kembali</a>
+                            <button type="submit" class="rounded bg-indigo-600 px-4 py-1.5 text-white hover:bg-indigo-700"><?= $editRecord ? 'Simpan Perubahan' : 'Simpan Guru' ?></button>
                         </div>
                     </form>
                 </div>
@@ -269,139 +597,17 @@
 </div>
 
 <script>
-    const currentSession = JSON.parse(sessionStorage.getItem('bkSession') || 'null');
-    if (!currentSession) window.location.replace('login.php');
-    const isStudent = currentSession?.role === 'Siswa';
-    document.getElementById('profileName').textContent = currentSession?.name || 'Guru BK';
-    document.getElementById('profileRole').textContent = currentSession?.role || 'Guru BK';
-
-    if (isStudent) {
-        document.getElementById('studentNotice').classList.remove('hidden');
-        document.querySelector('.nav-tabs').classList.add('hidden');
-        document.getElementById('section-konseling').classList.add('hidden');
-        document.getElementById('section-pengguna').classList.add('hidden');
-        document.getElementById('nav-pengguna').classList.add('hidden');
-        document.getElementById('nav-konseling').classList.add('hidden');
-        document.getElementById('pageTitle').textContent = 'Riwayat Konseling';
-        document.getElementById('breadcrumbActive').textContent = 'Akses Siswa';
-    }
-
-    const studentNames = { '1': 'Budi Santoso', '2': 'Siti Aminah' };
-    const teacherNames = { '1': 'Guru BK Hebat, S.Pd', '2': 'Drs. Ahmad Fauzi' };
-    const sessionKey = 'bkCounselingRecords';
-    const query = new URLSearchParams(window.location.search);
-    const editId = query.get('id');
-    const counselingForm = document.getElementById('counselingForm');
-    const dateInput = counselingForm.elements.namedItem('date');
-    dateInput.value = new Date().toISOString().slice(0, 10);
-
-    if (editId) {
-        const existingRecord = JSON.parse(localStorage.getItem(sessionKey) || '[]').find((record) => record.id === editId);
-        if (existingRecord) {
-            counselingForm.elements.namedItem('studentId').value = existingRecord.studentId;
-            const matchingTeacherId = Object.keys(teacherNames).find((id) => teacherNames[id] === existingRecord.teacher);
-            counselingForm.elements.namedItem('teacher').value = existingRecord.teacherId || matchingTeacherId || (teacherNames[existingRecord.teacher] ? existingRecord.teacher : '');
-            counselingForm.elements.namedItem('category').value = existingRecord.category;
-            dateInput.value = existingRecord.date;
-            counselingForm.elements.namedItem('description').value = existingRecord.description;
-            counselingForm.elements.namedItem('solution').value = existingRecord.solution;
-            document.querySelector('#section-konseling .card-header').innerHTML = '<i class="bi bi-pencil-square me-1"></i> Ubah Sesi Konseling';
-            counselingForm.querySelector('button[type="submit"]').textContent = 'Simpan Perubahan';
-        }
-    }
-
-    counselingForm.addEventListener('submit', (event) => {
-        event.preventDefault();
-        if (isStudent) return;
-        const formData = new FormData(counselingForm);
-        const entries = JSON.parse(localStorage.getItem(sessionKey) || '[]');
-        const record = {
-            id: editId || `session-${Date.now()}`,
-            studentId: formData.get('studentId'),
-            student: studentNames[formData.get('studentId')] || 'Siswa',
-            teacherId: formData.get('teacher'),
-            teacher: teacherNames[formData.get('teacher')],
-            category: formData.get('category'),
-            date: formData.get('date'),
-            description: formData.get('description').trim(),
-            solution: formData.get('solution').trim()
-        };
-        const updatedRecords = editId ? entries.map((item) => item.id === editId ? record : item) : [...entries, record];
-        localStorage.setItem(sessionKey, JSON.stringify(updatedRecords));
-        window.location.href = 'dashboard.php';
-    });
-
-    document.getElementById('userForm').addEventListener('submit', (event) => {
-        event.preventDefault();
-        if (isStudent) return;
-        const formData = new FormData(event.currentTarget);
-        const accounts = JSON.parse(localStorage.getItem('bkAccounts') || '[]');
-        accounts.push({
-            username: formData.get('username').trim(),
-            role: document.getElementById('tipeAkun').value,
-            relationId: document.getElementById('tipeAkun').value === 'Siswa' ? formData.get('studentId') : formData.get('teacherId')
-        });
-        localStorage.setItem('bkAccounts', JSON.stringify(accounts));
-        event.currentTarget.reset();
-        window.alert('Pengguna berhasil disimpan.');
-    });
-
-    // Fungsi berpindah antar 2 tipe form (Konseling & Pengguna)
-    function switchForm(type) {
-        const secKonseling = document.getElementById('section-konseling');
-        const secPengguna = document.getElementById('section-pengguna');
-        const navKonseling = document.getElementById('nav-konseling');
-        const navPengguna = document.getElementById('nav-pengguna');
-        const tabKonseling = document.getElementById('btn-tab-konseling');
-        const tabPengguna = document.getElementById('btn-tab-pengguna');
-        const pageTitle = document.getElementById('pageTitle');
-        const breadcrumbActive = document.getElementById('breadcrumbActive');
-
-        if (type === 'pengguna') {
-            secKonseling.classList.add('hidden');
-            secPengguna.classList.remove('hidden');
-            navKonseling.classList.remove('active');
-            navPengguna.classList.add('active');
-            tabKonseling.classList.remove('active');
-            tabPengguna.classList.add('active');
-            pageTitle.textContent = 'Manajemen Pengguna';
-            breadcrumbActive.textContent = 'Form Pengguna';
-        } else {
-            secPengguna.classList.add('hidden');
-            secKonseling.classList.remove('hidden');
-            navPengguna.classList.remove('active');
-            navKonseling.classList.add('active');
-            tabPengguna.classList.remove('active');
-            tabKonseling.classList.add('active');
-            pageTitle.textContent = 'Sesi Konseling';
-            breadcrumbActive.textContent = 'Form Konseling';
-        }
-    }
-
-    // Menyesuaikan pilihan FK id_guru / id_siswa berdasarkan tipe_akun
     function toggleRelasiAkun() {
-        const tipe = document.getElementById('tipeAkun').value;
+        const typeField = document.getElementById('tipeAkun');
+        if (!typeField) return;
+        const tipe = typeField.value;
         const fieldGuru = document.getElementById('fieldGuru');
         const fieldSiswa = document.getElementById('fieldSiswa');
-
-        if (tipe === 'Siswa') {
-            fieldGuru.classList.add('hidden');
-            fieldSiswa.classList.remove('hidden');
-        } else {
-            fieldSiswa.classList.add('hidden');
-            fieldGuru.classList.remove('hidden');
-        }
+        fieldGuru.classList.toggle('hidden', tipe !== 'Wali Kelas');
+        fieldSiswa.classList.toggle('hidden', tipe !== 'Siswa');
     }
 
-    // Otomatis buka form sesuai parameter URL (?type=pengguna atau ?type=konseling)
-    window.addEventListener('DOMContentLoaded', () => {
-        const params = new URLSearchParams(window.location.search);
-        const type = params.get('type');
-        if (type === 'pengguna') {
-            switchForm('pengguna');
-        }
-        toggleRelasiAkun();
-    });
+    toggleRelasiAkun();
 </script>
 </body>
 </html>

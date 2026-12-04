@@ -1,3 +1,74 @@
+<?php
+require_once __DIR__ . '/auth.php';
+requireLogin();
+
+$role = $_SESSION['role'];
+$isStudent = $role === 'Siswa';
+$profileName = $_SESSION['username'];
+if ($isStudent && $_SESSION['student_id'] !== null) {
+    $nameQuery = $conn->prepare('SELECT nama FROM siswa WHERE id_siswa = ?');
+    $nameQuery->bind_param('i', $_SESSION['student_id']);
+    $nameQuery->execute();
+    $profileName = $nameQuery->get_result()->fetch_column() ?: $profileName;
+} elseif (!$isStudent && $_SESSION['teacher_id'] !== null) {
+    $nameQuery = $conn->prepare('SELECT nama FROM guru WHERE id_guru = ?');
+    $nameQuery->bind_param('i', $_SESSION['teacher_id']);
+    $nameQuery->execute();
+    $profileName = $nameQuery->get_result()->fetch_column() ?: $profileName;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_session'])) {
+    verifyCsrfToken();
+    if ($isStudent) {
+        http_response_code(403);
+        exit('You do not have permission to delete counseling records.');
+    }
+    $sessionId = filter_var($_POST['delete_session'], FILTER_VALIDATE_INT);
+    if ($sessionId === false || $sessionId < 1) {
+        http_response_code(400);
+        exit('Invalid counseling record.');
+    }
+    $delete = $conn->prepare('DELETE FROM konseling WHERE id_konseling = ?');
+    $delete->bind_param('i', $sessionId);
+    $delete->execute();
+    header('Location: dashboard.php');
+    exit;
+}
+
+if ($isStudent) {
+    if ($_SESSION['student_id'] === null) {
+        $records = [];
+    } else {
+        $recordsQuery = $conn->prepare(
+            'SELECT k.id_konseling, k.tanggal, s.nama AS student_name, g.nama AS teacher_name,
+                    k.kategori_masalah, k.deskripsi_masalah, k.solusi
+             FROM konseling k
+             JOIN siswa s ON s.id_siswa = k.id_siswa
+             JOIN guru g ON g.id_guru = k.id_guru_bk
+             WHERE k.id_siswa = ? ORDER BY k.tanggal DESC, k.id_konseling DESC'
+        );
+        $recordsQuery->bind_param('i', $_SESSION['student_id']);
+        $recordsQuery->execute();
+        $records = $recordsQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+    }
+} else {
+    $recordsQuery = $conn->prepare(
+        'SELECT k.id_konseling, k.tanggal, s.nama AS student_name, g.nama AS teacher_name,
+                k.kategori_masalah, k.deskripsi_masalah, k.solusi
+         FROM konseling k
+         JOIN siswa s ON s.id_siswa = k.id_siswa
+         JOIN guru g ON g.id_guru = k.id_guru_bk
+         ORDER BY k.tanggal DESC, k.id_konseling DESC'
+    );
+    $recordsQuery->execute();
+    $records = $recordsQuery->get_result()->fetch_all(MYSQLI_ASSOC);
+}
+
+$counts = [];
+foreach (['siswa', 'guru', 'konseling', 'akun'] as $table) {
+    $counts[$table] = (int) $conn->query("SELECT COUNT(*) FROM `$table`")->fetch_row()[0];
+}
+?>
 <!DOCTYPE html>
 <html lang="id">
 <head>
@@ -59,7 +130,6 @@
 <body>
 
 <div class="flex">
-    <!-- Sidebar -->
     <nav class="sidebar flex flex-col">
         <div class="brand flex items-center gap-2">
             <i class="bi bi-mortarboard-fill text-cyan-400"></i>
@@ -69,63 +139,67 @@
         <div class="flex items-center gap-2 border-b border-white/10 p-3">
             <i class="bi bi-person-circle text-3xl text-white"></i>
             <div>
-                <div class="profile-copy text-sm font-semibold" id="profileName">Guru BK</div>
-                <span class="rounded-full bg-green-600 px-2 py-1 text-xs text-white" style="font-size: 0.65rem;" id="profileRole">Guru BK</span>
+                <div class="profile-copy text-sm font-semibold" id="profileName"><?= escapeHtml($profileName) ?></div>
+                <span class="rounded-full bg-green-600 px-2 py-1 text-xs text-white" style="font-size: 0.65rem;" id="profileRole"><?= escapeHtml($role) ?></span>
             </div>
         </div>
 
         <ul class="mt-2 flex flex-col">
+            <li class="sidebar-heading">Menu Utama</li>
             <li>
-                <a class="nav-link active" href="dashboard.php" aria-label="Dashboard" title="Dashboard">
-                    <i class="bi bi-speedometer2"></i><span>Dashboard</span>
-                </a>
-            </li>
-
-            <div class="sidebar-heading">Menu Utama</div>
-            <li>
-                <a class="nav-link" href="form.php?type=konseling" aria-label="Konseling" title="Konseling">
+                <a class="nav-link active" href="dashboard.php" aria-label="Konseling" title="Konseling">
                     <i class="bi bi-chat-dots-fill"></i><span>Konseling</span>
                 </a>
             </li>
-            <li>
-                <a class="nav-link" id="navPengguna" href="form.php?type=pengguna" aria-label="Pengguna" title="Pengguna">
-                    <i class="bi bi-people-fill"></i><span>Pengguna</span>
-                </a>
-            </li>
+            <?php if ($role === 'Admin'): ?>
+                <li>
+                    <a class="nav-link" href="data.php?type=pengguna" aria-label="Pengguna" title="Pengguna">
+                        <i class="bi bi-people-fill"></i><span>Pengguna</span>
+                    </a>
+                </li>
+                <li>
+                    <a class="nav-link" href="data.php?type=siswa" aria-label="Siswa" title="Siswa">
+                        <i class="bi bi-person-fill"></i><span>Siswa</span>
+                    </a>
+                </li>
+                <li>
+                    <a class="nav-link" href="data.php?type=guru" aria-label="Guru" title="Guru">
+                        <i class="bi bi-person-badge-fill"></i><span>Guru</span>
+                    </a>
+                </li>
+            <?php endif; ?>
         </ul>
 
         <div class="mt-auto border-t border-white/10 p-3">
-            <a href="login.php" class="flex w-full items-center justify-center gap-1 rounded border border-white px-2 py-1 text-sm text-white hover:bg-white hover:text-slate-800" onclick="sessionStorage.removeItem('bkSession')">
+            <a href="logout.php" class="flex w-full items-center justify-center gap-1 rounded border border-white px-2 py-1 text-sm text-white hover:bg-white hover:text-slate-800">
                 <i class="bi bi-box-arrow-left"></i><span class="logout-label">Keluar</span>
             </a>
         </div>
     </nav>
 
-    <!-- Main Content -->
     <div class="flex flex-1 flex-col">
-        <!-- Top Navbar -->
         <header class="flex items-center justify-between bg-white px-4 py-3 shadow-sm">
-            <h5 class="m-0 font-semibold text-slate-900" id="dashboardTitle">Dashboard &amp; Rekap Konseling</h5>
+            <h5 class="m-0 font-semibold text-slate-900" id="dashboardTitle"><?= $isStudent ? 'Riwayat Konseling' : 'Data Konseling' ?></h5>
             <nav aria-label="breadcrumb">
                 <ol class="m-0 flex list-none items-center gap-2 p-0 text-sm text-slate-500">
                     <li><a class="text-blue-600 hover:underline" href="dashboard.php">Home</a></li>
                     <li class="text-slate-400">/</li>
-                    <li class="text-slate-600">Dashboard</li>
+                    <li class="text-slate-600">Konseling</li>
                 </ol>
             </nav>
         </header>
 
-        <!-- Content Body -->
         <main class="p-4">
-            <!-- Info Boxes -->
+            <?php if (!$isStudent): ?>
             <div class="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4" id="summaryCards">
                 <div>
                     <div class="rounded-md bg-cyan-500 text-white shadow-sm">
                         <div class="flex items-center justify-between p-4">
                             <div>
-                                <h3 class="m-0 font-bold" id="totalStudents">124</h3>
+                                <h3 class="m-0 font-bold"><?= $counts['siswa'] ?></h3>
                                 <div class="text-sm">Total Siswa</div>
                             </div>
+                            <?php endif; ?>
                             <i class="bi bi-people text-4xl opacity-50"></i>
                         </div>
                     </div>
@@ -134,7 +208,7 @@
                     <div class="rounded-md bg-green-600 text-white shadow-sm">
                         <div class="flex items-center justify-between p-4">
                             <div>
-                                <h3 class="m-0 font-bold">4</h3>
+                                <h3 class="m-0 font-bold"><?= $counts['guru'] ?></h3>
                                 <div class="text-sm">Total Guru BK</div>
                             </div>
                             <i class="bi bi-person-badge text-4xl opacity-50"></i>
@@ -145,7 +219,7 @@
                     <div class="rounded-md bg-yellow-400 text-slate-900 shadow-sm">
                         <div class="flex items-center justify-between p-4">
                             <div>
-                                <h3 class="m-0 font-bold" id="totalSessions">0</h3>
+                                <h3 class="m-0 font-bold"><?= $counts['konseling'] ?></h3>
                                 <div class="text-sm">Sesi Konseling</div>
                             </div>
                             <i class="bi bi-chat-square-text text-4xl opacity-50"></i>
@@ -156,7 +230,7 @@
                     <div class="rounded-md bg-red-600 text-white shadow-sm">
                         <div class="flex items-center justify-between p-4">
                             <div>
-                                <h3 class="m-0 font-bold">12</h3>
+                                <h3 class="m-0 font-bold"><?= $counts['akun'] ?></h3>
                                 <div class="text-sm">Total Akun </div>
                             </div>
                             <i class="bi bi-shield-lock text-4xl opacity-50"></i>
@@ -165,13 +239,14 @@
                 </div>
             </div>
 
-            <!-- Tabel Data Konseling -->
             <div class="overflow-hidden rounded-md bg-white shadow-sm">
                 <div class="flex items-center justify-between bg-blue-600 px-4 py-2 text-white">
-                    <span class="font-semibold" id="tableTitle"><i class="bi bi-table mr-2"></i>Data Sesi Konseling Terbaru</span>
-                    <a id="addSessionButton" href="form.php?type=konseling" class="rounded bg-white px-3 py-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50">
-                        <i class="bi bi-plus-circle mr-1"></i> Tambah Konseling
-                    </a>
+                    <span class="font-semibold" id="tableTitle"><i class="bi bi-table mr-2"></i><?= $isStudent ? 'Riwayat Konseling Saya' : 'Data Sesi Konseling Terbaru' ?></span>
+                    <?php if (!$isStudent): ?>
+                        <a id="addSessionButton" href="form.php?type=konseling" class="rounded bg-white px-3 py-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50">
+                            <i class="bi bi-plus-circle mr-1"></i> Tambah Konseling
+                        </a>
+                    <?php endif; ?>
                 </div>
                 <div class="p-4">
                     <div class="overflow-x-auto">
@@ -188,7 +263,32 @@
                                     <th width="12%" class="action-column">Aksi</th>
                                 </tr>
                             </thead>
-                            <tbody id="recordsBody"></tbody>
+                            <tbody>
+                                <?php if ($records === []): ?>
+                                    <tr><td colspan="<?= $isStudent ? 7 : 8 ?>" class="py-4 text-center text-slate-500">Belum ada sesi konseling di database.</td></tr>
+                                <?php else: ?>
+                                    <?php foreach ($records as $index => $record): ?>
+                                        <tr>
+                                            <td><?= $index + 1 ?></td>
+                                            <td><?= escapeHtml(date('d/m/Y', strtotime($record['tanggal']))) ?></td>
+                                            <td><?= escapeHtml($record['student_name']) ?></td>
+                                            <td><?= escapeHtml($record['teacher_name']) ?></td>
+                                            <td><span class="inline-block rounded-full bg-cyan-400 px-2 py-1 text-xs text-slate-900"><?= escapeHtml($record['kategori_masalah']) ?></span></td>
+                                            <td><?= escapeHtml($record['deskripsi_masalah']) ?></td>
+                                            <td><?= escapeHtml($record['solusi']) ?></td>
+                                            <?php if (!$isStudent): ?>
+                                                <td class="whitespace-nowrap">
+                                                    <a href="form.php?type=konseling&amp;id=<?= (int) $record['id_konseling'] ?>" class="mr-1 inline-block rounded bg-yellow-400 px-2 py-1 text-slate-900 hover:bg-yellow-500" aria-label="Ubah sesi"><i class="bi bi-pencil"></i></a>
+                                                    <form method="post" class="inline" onsubmit="return confirm('Hapus sesi konseling ini?')">
+                                                        <input type="hidden" name="csrf_token" value="<?= escapeHtml(csrfToken()) ?>">
+                                                        <button type="submit" name="delete_session" value="<?= (int) $record['id_konseling'] ?>" class="rounded bg-red-600 px-2 py-1 text-white hover:bg-red-700" aria-label="Hapus sesi"><i class="bi bi-trash"></i></button>
+                                                    </form>
+                                                </td>
+                                            <?php endif; ?>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                            </tbody>
                         </table>
                     </div>
                 </div>
@@ -197,72 +297,5 @@
     </div>
 </div>
 
-<script>
-    const session = JSON.parse(sessionStorage.getItem('bkSession') || 'null');
-    if (!session) window.location.replace('login.php');
-
-    const storageKey = 'bkCounselingRecords';
-    const defaultRecords = [
-        { id: 'sample-1', studentId: '1', student: 'Budi Santoso', teacher: 'Guru BK Hebat', category: 'Konseling Belajar', date: '2026-11-17', description: 'Sulit mengikuti pelajaran untuk beberapa guru', solution: 'Mencoba untuk ikut kelas tambahan' },
-        { id: 'sample-2', studentId: '2', student: 'Siti Aminah', teacher: 'Guru BK Hebat', category: 'Konseling Pribadi', date: '2026-11-15', description: 'Kurang percaya diri saat presentasi di kelas', solution: 'Latihan komunikasi bertahap dengan wali kelas' }
-    ];
-    if (!localStorage.getItem(storageKey)) localStorage.setItem(storageKey, JSON.stringify(defaultRecords));
-
-    const records = JSON.parse(localStorage.getItem(storageKey) || '[]');
-    const isStudent = session?.role === 'Siswa';
-    document.getElementById('profileName').textContent = session?.name || 'Guru BK';
-    document.getElementById('profileRole').textContent = session?.role || 'Guru BK';
-    document.getElementById('navPengguna').classList.toggle('hidden', isStudent);
-    document.getElementById('summaryCards').classList.toggle('hidden', isStudent);
-    document.getElementById('addSessionButton').classList.toggle('hidden', isStudent);
-    document.getElementById('dashboardTitle').textContent = isStudent ? 'Riwayat Konseling' : 'Dashboard & Rekap Konseling';
-    document.getElementById('tableTitle').innerHTML = `<i class="bi bi-table me-2"></i>${isStudent ? 'Riwayat Konseling Saya' : 'Data Sesi Konseling Terbaru'}`;
-
-    const visibleRecords = isStudent ? records.filter((record) => record.studentId === String(session.studentId)) : records;
-    document.getElementById('totalSessions').textContent = records.length;
-    document.getElementById('totalStudents').textContent = new Set(records.map((record) => record.studentId)).size;
-    const recordsBody = document.getElementById('recordsBody');
-    if (isStudent) document.querySelectorAll('.action-column').forEach((cell) => cell.classList.add('hidden'));
-
-    visibleRecords.forEach((record, index) => {
-        const row = document.createElement('tr');
-        const values = [index + 1, new Date(`${record.date}T00:00:00`).toLocaleDateString('id-ID'), record.student, record.teacher, record.category, record.description, record.solution];
-        values.forEach((value, cellIndex) => {
-            const cell = document.createElement('td');
-            if (cellIndex === 4) {
-                const badge = document.createElement('span');
-                badge.className = 'inline-block rounded-full bg-cyan-400 px-2 py-1 text-xs text-slate-900';
-                badge.textContent = value;
-                cell.appendChild(badge);
-            } else {
-                cell.textContent = value;
-            }
-            row.appendChild(cell);
-        });
-        if (!isStudent) {
-            const actions = document.createElement('td');
-            actions.className = 'whitespace-nowrap';
-            actions.innerHTML = `<a href="form.php?type=konseling&id=${encodeURIComponent(record.id)}" class="mr-1 inline-block rounded bg-yellow-400 px-2 py-1 text-slate-900 hover:bg-yellow-500" aria-label="Ubah sesi"><i class="bi bi-pencil"></i></a> <button type="button" class="rounded bg-red-600 px-2 py-1 text-white hover:bg-red-700" aria-label="Hapus sesi"><i class="bi bi-trash"></i></button>`;
-            actions.querySelector('button').addEventListener('click', () => {
-                if (!window.confirm(`Hapus sesi konseling ${record.student}?`)) return;
-                const remaining = JSON.parse(localStorage.getItem(storageKey) || '[]').filter((item) => item.id !== record.id);
-                localStorage.setItem(storageKey, JSON.stringify(remaining));
-                window.location.reload();
-            });
-            row.appendChild(actions);
-        }
-        recordsBody.appendChild(row);
-    });
-
-    if (visibleRecords.length === 0) {
-        const emptyRow = document.createElement('tr');
-        const emptyCell = document.createElement('td');
-        emptyCell.colSpan = isStudent ? 7 : 8;
-        emptyCell.className = 'py-4 text-center text-slate-500';
-        emptyCell.textContent = 'Belum ada sesi konseling.';
-        emptyRow.appendChild(emptyCell);
-        recordsBody.appendChild(emptyRow);
-    }
-</script>
 </body>
 </html>
